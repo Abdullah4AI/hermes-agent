@@ -5,6 +5,7 @@ model auto-correction, config loading, validation edge cases, and
 end-to-end dispatch.  All external dependencies are mocked.
 """
 
+import base64
 import os
 import sys
 import struct
@@ -65,6 +66,8 @@ def clean_env(monkeypatch):
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("HERMES_LOCAL_STT_COMMAND", raising=False)
     monkeypatch.delenv("HERMES_LOCAL_STT_LANGUAGE", raising=False)
 
@@ -1537,6 +1540,214 @@ class TestTranscribeAudioElevenLabsDispatch:
             transcribe_audio(sample_ogg, model="scribe_v2")
 
         assert mock_elevenlabs.call_args[0][1] == "scribe_v2"
+
+
+# ============================================================================
+# Gemini STT provider
+# ============================================================================
+
+class TestGetProviderGemini:
+    def test_explicit_gemini_reads_config_backed_env_helper(self, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {"GEMINI_API_KEY": "config-backed-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+
+        assert tt._get_provider({"provider": "gemini"}) == "gemini"
+
+    def test_explicit_gemini_accepts_google_api_key(self, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {"GOOGLE_API_KEY": "google-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+
+        assert tt._get_provider({"provider": "gemini"}) == "gemini"
+
+    def test_explicit_gemini_without_key_returns_none(self, monkeypatch):
+        from tools import transcription_tools as tt
+
+        monkeypatch.setattr(tt, "get_env_value", lambda _name, default=None: default)
+
+        assert tt._get_provider({"provider": "gemini"}) == "none"
+
+    def test_auto_detects_gemini_after_existing_openai_and_mistral_paths(self, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {"GEMINI_API_KEY": "gemini-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+        monkeypatch.setattr(tt, "_HAS_FASTER_WHISPER", False)
+        monkeypatch.setattr(tt, "_HAS_OPENAI", False)
+        monkeypatch.setattr(tt, "_HAS_MISTRAL", False)
+        monkeypatch.setattr(tt, "_has_local_command", lambda: False)
+
+        assert tt._get_provider({}) == "gemini"
+
+
+class TestTranscribeGemini:
+    @staticmethod
+    def _success_response(text="مرحبا من Hermes"):
+        response = MagicMock()
+        response.status_code = 200
+        response.text = ""
+        response.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": text}]}}]
+        }
+        return response
+
+    def test_missing_key_returns_actionable_error(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        monkeypatch.setattr(tt, "get_env_value", lambda _name, default=None: default)
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result["success"] is False
+        assert "GEMINI_API_KEY" in result["error"]
+        assert "GOOGLE_API_KEY" in result["error"]
+
+    def test_request_uses_generate_content_and_inline_audio(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        with open(sample_wav, "rb") as audio_file:
+            audio_bytes = audio_file.read()
+        values = {"GEMINI_API_KEY": "config-backed-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+        monkeypatch.setattr(
+            tt,
+            "_load_stt_config",
+            lambda: {
+                "gemini": {
+                    "base_url": "https://gemini.example.test/v1beta/",
+                    "prompt": "Return only the transcript",
+                }
+            },
+        )
+        post = MagicMock(return_value=self._success_response())
+        monkeypatch.setattr("requests.post", post)
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result == {
+            "success": True,
+            "transcript": "مرحبا من Hermes",
+            "provider": "gemini",
+        }
+        call = post.call_args
+        assert call.args[0] == "https://gemini.example.test/v1beta/models/gemini-test-model:generateContent"
+        assert call.kwargs["params"] == {"key": "config-backed-key"}
+        assert call.kwargs["headers"] == {"Content-Type": "application/json"}
+        assert call.kwargs["timeout"] == 120
+        parts = call.kwargs["json"]["contents"][0]["parts"]
+        assert parts[0] == {"text": "Return only the transcript"}
+        assert parts[1]["inlineData"]["mimeType"] == "audio/wav"
+        assert base64.b64decode(parts[1]["inlineData"]["data"]) == audio_bytes
+
+    def test_mime_map_covers_every_supported_format(self):
+        from tools.transcription_tools import GEMINI_AUDIO_MIME_TYPES, SUPPORTED_FORMATS
+
+        assert set(GEMINI_AUDIO_MIME_TYPES) == SUPPORTED_FORMATS
+
+    @pytest.mark.parametrize(
+        ("suffix", "expected_mime"),
+        [
+            (".webm", "audio/webm"),
+            (".aac", "audio/aac"),
+            (".flac", "audio/flac"),
+            (".ogg", "audio/ogg"),
+            (".mpga", "audio/mpeg"),
+        ],
+    )
+    def test_supported_formats_keep_their_mime_type(
+        self, tmp_path, suffix, expected_mime, monkeypatch
+    ):
+        from tools import transcription_tools as tt
+
+        audio_path = tmp_path / f"sample{suffix}"
+        audio_path.write_bytes(b"audio-bytes")
+        values = {"GOOGLE_API_KEY": "google-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        post = MagicMock(return_value=self._success_response("ok"))
+        monkeypatch.setattr("requests.post", post)
+
+        result = tt._transcribe_gemini(str(audio_path), "gemini-test-model")
+
+        assert result["success"] is True
+        inline = post.call_args.kwargs["json"]["contents"][0]["parts"][1]["inlineData"]
+        assert inline["mimeType"] == expected_mime
+
+    def test_http_error_surfaces_api_message(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {"GEMINI_API_KEY": "gemini-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        response = MagicMock()
+        response.status_code = 429
+        response.text = "rate limited"
+        response.json.return_value = {"error": {"message": "quota exhausted"}}
+        monkeypatch.setattr("requests.post", MagicMock(return_value=response))
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result["success"] is False
+        assert "HTTP 429" in result["error"]
+        assert "quota exhausted" in result["error"]
+
+    def test_malformed_success_response_returns_failure(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {"GEMINI_API_KEY": "gemini-key"}
+        monkeypatch.setattr(tt, "get_env_value", lambda name, default=None: values.get(name, default))
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        response = MagicMock()
+        response.status_code = 200
+        response.text = ""
+        response.json.return_value = {"candidates": []}
+        monkeypatch.setattr("requests.post", MagicMock(return_value=response))
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result["success"] is False
+        assert "empty transcript" in result["error"]
+
+
+class TestTranscribeAudioGeminiDispatch:
+    def test_dispatches_with_configured_model(self, sample_wav):
+        config = {
+            "enabled": True,
+            "provider": "gemini",
+            "gemini": {"model": "gemini-custom-model"},
+        }
+        with patch("tools.transcription_tools._load_stt_config", return_value=config), \
+             patch("tools.transcription_tools._get_provider", return_value="gemini"), \
+             patch(
+                 "tools.transcription_tools._transcribe_gemini",
+                 return_value={"success": True, "transcript": "hi", "provider": "gemini"},
+             ) as mock_gemini:
+            from tools.transcription_tools import transcribe_audio
+            result = transcribe_audio(sample_wav)
+
+        assert result["success"] is True
+        assert result["provider"] == "gemini"
+        mock_gemini.assert_called_once_with(sample_wav, "gemini-custom-model")
+
+    def test_model_argument_overrides_config(self, sample_wav):
+        config = {
+            "enabled": True,
+            "provider": "gemini",
+            "gemini": {"model": "gemini-config-model"},
+        }
+        with patch("tools.transcription_tools._load_stt_config", return_value=config), \
+             patch("tools.transcription_tools._get_provider", return_value="gemini"), \
+             patch(
+                 "tools.transcription_tools._transcribe_gemini",
+                 return_value={"success": True, "transcript": "hi", "provider": "gemini"},
+             ) as mock_gemini:
+            from tools.transcription_tools import transcribe_audio
+            transcribe_audio(sample_wav, model="gemini-override")
+
+        mock_gemini.assert_called_once_with(sample_wav, "gemini-override")
 
 
 # Shell safety — shlex.split on auto-detected templates
