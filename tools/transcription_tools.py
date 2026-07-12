@@ -104,6 +104,7 @@ OPENAI_BASE_URL = os.getenv("STT_OPENAI_BASE_URL", "https://api.openai.com/v1")
 XAI_STT_BASE_URL = os.getenv("XAI_STT_BASE_URL", "https://api.x.ai/v1")
 ELEVENLABS_STT_BASE_URL = os.getenv("ELEVENLABS_STT_BASE_URL", "https://api.elevenlabs.io/v1")
 GEMINI_STT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_MAX_INLINE_AUDIO_SIZE = 14 * 1024 * 1024
 
 SUPPORTED_FORMATS = {".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".ogg", ".aac", ".flac"}
 GEMINI_AUDIO_MIME_TYPES = {
@@ -1674,6 +1675,8 @@ def _transcribe_gemini(file_path: str, model_name: str) -> Dict[str, Any]:
         or get_env_value("GEMINI_BASE_URL")
         or GEMINI_STT_BASE_URL
     ).strip().rstrip("/")
+    if base_url.endswith("/openai"):
+        base_url = base_url[: -len("/openai")]
     prompt = str(
         gemini_config.get("prompt")
         or (
@@ -1692,6 +1695,17 @@ def _transcribe_gemini(file_path: str, model_name: str) -> Dict[str, Any]:
     try:
         import requests
 
+        audio_size = Path(file_path).stat().st_size
+        if audio_size > GEMINI_MAX_INLINE_AUDIO_SIZE:
+            return {
+                "success": False,
+                "transcript": "",
+                "error": (
+                    "Audio file is too large for Gemini inline transcription "
+                    f"({audio_size / (1024 * 1024):.1f} MB). Maximum supported "
+                    "size is 14 MB."
+                ),
+            }
         audio_bytes = Path(file_path).read_bytes()
         payload: Dict[str, Any] = {
             "contents": [
@@ -1711,8 +1725,11 @@ def _transcribe_gemini(file_path: str, model_name: str) -> Dict[str, Any]:
         }
         response = requests.post(
             f"{base_url}/models/{model_name}:generateContent",
-            params={"key": api_key},
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-goog-api-key": api_key,
+            },
             json=payload,
             timeout=120,
         )
@@ -1725,6 +1742,7 @@ def _transcribe_gemini(file_path: str, model_name: str) -> Dict[str, Any]:
                 detail = detail or response.text[:300]
             except Exception:
                 detail = response.text[:300]
+            detail = str(detail).replace(api_key, "[REDACTED]")
             return {
                 "success": False,
                 "transcript": "",
@@ -1767,11 +1785,14 @@ def _transcribe_gemini(file_path: str, model_name: str) -> Dict[str, Any]:
             "error": f"Permission denied: {file_path}",
         }
     except Exception as exc:
-        logger.error("Gemini STT transcription failed: %s", exc, exc_info=True)
+        safe_error = str(exc).replace(api_key, "[REDACTED]")
+        # Do not attach exc_info here: a requests exception may contain the
+        # request URL or headers, and therefore credentials, in its traceback.
+        logger.error("Gemini STT transcription failed: %s", safe_error)
         return {
             "success": False,
             "transcript": "",
-            "error": f"Gemini STT transcription failed: {exc}",
+            "error": f"Gemini STT transcription failed: {safe_error}",
         }
 
 

@@ -1634,8 +1634,12 @@ class TestTranscribeGemini:
         }
         call = post.call_args
         assert call.args[0] == "https://gemini.example.test/v1beta/models/gemini-test-model:generateContent"
-        assert call.kwargs["params"] == {"key": "config-backed-key"}
-        assert call.kwargs["headers"] == {"Content-Type": "application/json"}
+        assert "params" not in call.kwargs
+        assert call.kwargs["headers"] == {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "x-goog-api-key": "config-backed-key",
+        }
         assert call.kwargs["timeout"] == 120
         parts = call.kwargs["json"]["contents"][0]["parts"]
         assert parts[0] == {"text": "Return only the transcript"}
@@ -1675,6 +1679,75 @@ class TestTranscribeGemini:
         assert result["success"] is True
         inline = post.call_args.kwargs["json"]["contents"][0]["parts"][1]["inlineData"]
         assert inline["mimeType"] == expected_mime
+
+    def test_shared_openai_compatible_base_url_is_normalized(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        values = {
+            "GEMINI_API_KEY": "gemini-key",
+            "GEMINI_BASE_URL": "https://gemini.example.test/v1beta/openai/",
+        }
+        monkeypatch.setattr(
+            tt,
+            "get_env_value",
+            lambda name, default=None: values.get(name, default),
+        )
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        post = MagicMock(return_value=self._success_response("ok"))
+        monkeypatch.setattr("requests.post", post)
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result["success"] is True
+        assert post.call_args.args[0] == (
+            "https://gemini.example.test/v1beta/models/"
+            "gemini-test-model:generateContent"
+        )
+
+    def test_rejects_audio_too_large_for_inline_request(self, tmp_path, monkeypatch):
+        from tools import transcription_tools as tt
+
+        audio_path = tmp_path / "too-large.flac"
+        with audio_path.open("wb") as audio_file:
+            audio_file.truncate(tt.GEMINI_MAX_INLINE_AUDIO_SIZE + 1)
+        values = {"GEMINI_API_KEY": "gemini-key"}
+        monkeypatch.setattr(
+            tt,
+            "get_env_value",
+            lambda name, default=None: values.get(name, default),
+        )
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        post = MagicMock()
+        monkeypatch.setattr("requests.post", post)
+
+        result = tt._transcribe_gemini(str(audio_path), "gemini-test-model")
+
+        assert result["success"] is False
+        assert "too large" in result["error"].lower()
+        assert "14 MB" in result["error"]
+        post.assert_not_called()
+
+    def test_exception_does_not_expose_api_key(self, sample_wav, monkeypatch):
+        from tools import transcription_tools as tt
+
+        secret = "SECRET_EXAMPLE_KEY"
+        values = {"GEMINI_API_KEY": secret}
+        monkeypatch.setattr(
+            tt,
+            "get_env_value",
+            lambda name, default=None: values.get(name, default),
+        )
+        monkeypatch.setattr(tt, "_load_stt_config", lambda: {})
+        monkeypatch.setattr(
+            "requests.post",
+            MagicMock(side_effect=RuntimeError(f"request failed for credential {secret}")),
+        )
+
+        result = tt._transcribe_gemini(sample_wav, "gemini-test-model")
+
+        assert result["success"] is False
+        assert secret not in result["error"]
+        assert "[REDACTED]" in result["error"]
 
     def test_http_error_surfaces_api_message(self, sample_wav, monkeypatch):
         from tools import transcription_tools as tt
